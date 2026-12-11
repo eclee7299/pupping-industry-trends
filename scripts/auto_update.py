@@ -1,8 +1,13 @@
+import html
 import json
 import os
 import re
 import sys
+import time
+import urllib.error
+import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta, timezone
 
 KST = timezone(timedelta(hours=9))
@@ -13,38 +18,182 @@ if not API_KEY:
     print("ERROR: GEMINI_API_KEY is missing.", file=sys.stderr)
     sys.exit(1)
 
+# 무료 등급(Free Tier) 정상 지원 모델 순서 (유료 google_search 도구 미사용)
 MODELS = [
+    "gemini-3.8-flash",
     "gemini-4-hydrogen",
     "gemini-3.5-flash-lite",
-    "gemini-2.5-flash-lite",
+    "gemini-3.6-flash",
 ]
 
-PROMPT = f"""오늘 날짜는 {TODAY} (한국 시간)입니다.
-반드시 Google 검색 도구를 사용해 실제 존재하는 한국 반려동물(강아지) 용품 시장 및 10대 매트 브랜드의 최신 동향을 팩트 체크한 뒤, 아래 JSON 스키마에 맞춰 순수 JSON만 출력하세요. (마크다운 코드블록 없이 JSON 객체만 반환)
+HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+}
 
-[엄격한 검증 규칙]
-1. 사료, 간식, 영양제는 절대 제외하고 강아지 용품(산책·의류·목욕·위생·장난감·리빙·하우스·유모차 등)만 다룹니다.
-2. 추측하거나 존재하지 않는 신제품·행사를 절대 지어내지 마세요. 검색으로 실제 확인된 상품명, 브랜드, 행사 일정만 작성하고 sourceLabel에 확인 출처(예: "✓ 바잇미 공식몰 확인")를 명시하세요.
+
+def strip_tags(text: str) -> str:
+    text = html.unescape(text or "")
+    text = re.sub(r"<[^>]+>", " ", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def fetch_google_news_rss(query: str, max_items: int = 5) -> list:
+    encoded = urllib.parse.quote(query)
+    url = f"https://news.google.com/rss/search?q={encoded}&hl=ko&gl=KR&ceid=KR:ko"
+    results = []
+    try:
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            xml_data = resp.read()
+        root = ET.fromstring(xml_data)
+        for item in root.findall(".//item")[:max_items]:
+            title = strip_tags(item.findtext("title", ""))
+            link = (item.findtext("link", "") or "").strip()
+            pub_date = (item.findtext("pubDate", "") or "").strip()
+            source = strip_tags(item.findtext("source", ""))
+            if title:
+                results.append({
+                    "title": title,
+                    "url": link,
+                    "pubDate": pub_date,
+                    "source": source or "Google 뉴스",
+                })
+    except Exception as e:
+        print(f"RSS fetch warning ({query}): {e}", file=sys.stderr)
+    return results
+
+
+def fetch_ddg_web(query: str, max_items: int = 4) -> list:
+    encoded = urllib.parse.quote(query)
+    url = f"https://html.duckduckgo.com/html/?q={encoded}"
+    results = []
+    try:
+        req = urllib.request.Request(url, headers=HEADERS)
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            page = resp.read().decode("utf-8", errors="ignore")
+        blocks = re.findall(
+            r'<a[^>]+class="result__a"[^>]+href="([^"]+)"[^>]*>([\s\S]*?)</a>[\s\S]*?<a[^>]+class="result__snippet"[^>]*>([\s\S]*?)</a>',
+            page,
+        )
+        for href, raw_title, raw_snip in blocks[:max_items]:
+            title = strip_tags(raw_title)
+            snippet = strip_tags(raw_snip)
+            clean_url = href
+            if "uddg=" in href:
+                parsed = urllib.parse.parse_qs(urllib.parse.urlparse(href).query)
+                if "uddg" in parsed:
+                    clean_url = parsed["uddg"][0]
+            if title:
+                results.append({
+                    "title": title,
+                    "snippet": snippet,
+                    "url": clean_url,
+                })
+    except Exception as e:
+        print(f"Web search warning ({query}): {e}", file=sys.stderr)
+    return results
+
+
+def gather_live_evidence() -> dict:
+    return {
+        "industry_news": fetch_google_news_rss("강아지 용품 신제품 OR 하네스 OR 유모차 OR 목욕용품 -사료 -영양제", 6),
+        "pet_fairs_promos": fetch_google_news_rss("케이펫페어 OR 반려동물 용품 할인 기획전 -사료", 5),
+        "brand_official": {
+            "바잇미": fetch_ddg_web("site:biteme.co.kr 신상품 OR 연말결산", 3),
+            "리카리카": fetch_ddg_web("site:likalika.com 하네스 OR 유모차", 3),
+            "페스룸": fetch_ddg_web("site:pethroom.com 신상품 OR 샴푸", 3),
+        },
+        "mat_brands": {
+            "디팡": fetch_ddg_web("site:dfang.co.kr 폴딩매트 OR 러그매트", 3),
+            "피오르": fetch_ddg_web("피오르 강아지 미끄럼방지 매트", 3),
+            "리포소펫": fetch_ddg_web("site:riposopet.com 매트", 3),
+            "올웨이즈올펫": fetch_ddg_web("site:allwaysallpet.com 매트", 3),
+            "이리로 매트": fetch_ddg_web("site:ililo.co.kr 애완매트", 3),
+            "실리어스": fetch_ddg_web("site:silius.co.kr 실리콘 매트", 3),
+            "휘슬펫": fetch_ddg_web("휘슬펫 강아지 매트", 3),
+            "휴팡": fetch_ddg_web("site:hupang.co.kr 강아지매트", 3),
+            "텍미홈": fetch_ddg_web("텍미홈 라운 펫 롤매트", 3),
+            "BARKY": fetch_ddg_web("site:barky.kr 매트", 3),
+        },
+    }
+
+
+def call_gemini_text(model_name: str, prompt: str) -> str:
+    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
+    payload = {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "temperature": 0.15,
+            "responseMimeType": "application/json",
+        },
+    }
+    req = urllib.request.Request(
+        url,
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Content-Type": "application/json",
+            "x-goog-api-key": API_KEY,
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=120) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        parts = data["candidates"][0]["content"]["parts"]
+        return "".join(p.get("text", "") for p in parts).strip()
+    except urllib.error.HTTPError as e:
+        err_detail = e.read().decode("utf-8", errors="ignore")[:300]
+        raise RuntimeError(f"HTTP {e.code} ({e.reason}): {err_detail}")
+
+
+def extract_json(raw_text: str) -> dict:
+    cleaned = re.sub(r"^```(?:json)?\s*", "", raw_text.strip(), flags=re.IGNORECASE)
+    cleaned = re.sub(r"\s*```$", "", cleaned.strip())
+    start = cleaned.find("{")
+    end = cleaned.rfind("}")
+    if start == -1 or end == -1:
+        raise ValueError("JSON object not found in Gemini response")
+    return json.loads(cleaned[start : end + 1])
+
+
+def load_existing_state() -> dict:
+    if os.path.exists("trends-data.json"):
+        with open("trends-data.json", "r", encoding="utf-8") as f:
+            return json.load(f)
+    if os.path.exists("index.html"):
+        with open("index.html", "r", encoding="utf-8") as f:
+            html_text = f.read()
+        m = re.search(r"/\*__INITIAL_DATA_START__\*/([\s\S]*?)/\*__INITIAL_DATA_END__\*/", html_text)
+        if m:
+            return json.loads(m.group(1))
+    raise FileNotFoundError("Neither trends-data.json nor index.html INITIAL_DATA found.")
+
+
+def main():
+    print(f"[{TODAY}] Gathering live Korean pet industry & mat brand search results...")
+    live_data = gather_live_evidence()
+    state = load_existing_state()
+
+    prompt = f"""오늘 날짜는 {TODAY} (한국 시간)입니다.
+아래 [실시간 수집 웹·뉴스 검색 결과]와 [기존 검증 데이터]만을 근거로, 퍼핑(PUPPING) 주간 업계 동향 대시보드용 최신 JSON을 작성하세요.
+
+[엄격한 작성 원칙]
+1. 사료, 간식, 영양제는 절대 제외하고 강아지 용품(산책·의류·목욕·위생·장난감·리빙·하우스·유모차 등)만 포함합니다.
+2. 검색 결과에 없는 가짜 상품명이나 행사를 절대 지어내지 마세요. 새로운 근거가 부족한 항목은 기존 검증 데이터의 사실 내용을 유지하고 날짜만 {TODAY}로 갱신하세요.
 3. matBrands 배열에는 반드시 아래 10개 브랜드를 순서대로 모두 포함하세요:
-   1) 디팡 (dfang)
-   2) 피오르 (Fiori)
-   3) 리포소펫 (RIPOSOpet)
-   4) 올웨이즈올펫 (AlwaysAllPet)
-   5) 이리로 매트 (ililo)
-   6) 실리어스 (SILIUS)
-   7) 휘슬펫 (Whistle Pet)
-   8) 휴팡 (Hupang)
-   9) 텍미홈 (TAKEMEHOM)
-   10) BARKY (바키)
+   1) 디팡 (dfang), 2) 피오르 (Fiori), 3) 리포소펫 (RIPOSOpet), 4) 올웨이즈올펫 (AlwaysAllPet), 5) 이리로 매트 (ililo),
+   6) 실리어스 (SILIUS), 7) 휘슬펫 (Whistle Pet), 8) 휴팡 (Hupang), 9) 텍미홈 (TAKEMEHOM), 10) BARKY (바키)
 
-[출력 JSON 형식]
+[실시간 수집 웹·뉴스 검색 결과]
+{json.dumps(live_data, ensure_ascii=False, indent=2)}
+
+[기존 검증 데이터]
+{json.dumps(state, ensure_ascii=False, indent=2)}
+
+[출력 JSON 스키마]
 {{
   "lastVerifiedDate": "{TODAY}",
-  "insights": [
-    "핵심 인사이트 1",
-    "핵심 인사이트 2",
-    "핵심 인사이트 3"
-  ],
+  "insights": ["핵심 인사이트 1", "핵심 인사이트 2", "핵심 인사이트 3"],
   "trends": [
     {{
       "id": "tr-{TODAY.replace('-', '')}-1",
@@ -55,7 +204,7 @@ PROMPT = f"""오늘 날짜는 {TODAY} (한국 시간)입니다.
       "sourceLabel": "✓ 출처 명시",
       "title": "트렌드 제목",
       "background": "현상 및 시장 배경",
-      "evidence": "실제 검색으로 확인된 근거 데이터",
+      "evidence": "실제 검색 근거",
       "takeaway": "퍼핑(PUPPING) 적용 시사점",
       "url": "https://...",
       "hashtag": "해시태그"
@@ -68,8 +217,8 @@ PROMPT = f"""오늘 날짜는 {TODAY} (한국 시간)입니다.
       "tag": "용품 카테고리",
       "priority": "핵심",
       "date": "{TODAY}",
-      "sourceLabel": "✓ 공식몰/스마트스토어 확인",
-      "title": "실제 출시 상품명",
+      "sourceLabel": "✓ 공식몰/뉴스 확인",
+      "title": "실제 상품명",
       "summary": "상품 특징 및 판매 정보 요약",
       "takeaway": "퍼핑(PUPPING) 적용 포인트",
       "url": "https://...",
@@ -115,70 +264,25 @@ PROMPT = f"""오늘 날짜는 {TODAY} (한국 시간)입니다.
       "tag": "주력 제품군",
       "updatedAt": "{TODAY}",
       "sourceLabel": "✓ 디팡 공식몰 확인",
-      "newProduct": "실제 확인된 신제품 및 주력 라인업",
-      "instaFeed": "인스타그램 피드 및 핵심 소구 포인트",
-      "discountEvent": "현재 진행 중인 할인 행사·프로모션",
+      "newProduct": "신제품 및 주력 라인업",
+      "instaFeed": "인스타그램 피드 및 소구 포인트",
+      "discountEvent": "할인 행사·프로모션",
       "puppingStrategy": "퍼핑(PUPPING) 대응 전략",
-      "storeUrl": "https://dfang.co.kr/",
-      "smartstoreSearch": "https://search.shopping.naver.com/search/all?query=%EB%94%94%ED%8C%A1+%EA%B0%95%EC%95%84%EC%A7%80%EB%A7%A4%ED%8A%B8&sort=date",
-      "instaTagUrl": "https://www.instagram.com/explore/tags/%EB%94%94%ED%8C%A1%EB%A7%A4%ED%8A%B8/"
+      "storeUrl": "https://...",
+      "smartstoreSearch": "https://...",
+      "instaTagUrl": "https://..."
     }}
   ]
 }}
 """
 
-
-def call_gemini(model_name: str) -> str:
-    url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent"
-    payload = {
-        "contents": [{"parts": [{"text": PROMPT}]}],
-        "tools": [{"google_search": {}}],
-        "generationConfig": {"temperature": 0.2},
-    }
-    req = urllib.request.Request(
-        url,
-        data=json.dumps(payload).encode("utf-8"),
-        headers={
-            "Content-Type": "application/json",
-            "x-goog-api-key": API_KEY,
-        },
-        method="POST",
-    )
-    with urllib.request.urlopen(req, timeout=120) as resp:
-        data = json.loads(resp.read().decode("utf-8"))
-    parts = data["candidates"][0]["content"]["parts"]
-    return "".join(p.get("text", "") for p in parts).strip()
-
-
-def extract_json(raw_text: str) -> dict:
-    cleaned = re.sub(r"^```(?:json)?\s*", "", raw_text.strip(), flags=re.IGNORECASE)
-    cleaned = re.sub(r"\s*```$", "", cleaned.strip())
-    start = cleaned.find("{")
-    end = cleaned.rfind("}")
-    if start == -1 or end == -1:
-        raise ValueError("JSON object not found in Gemini response")
-    return json.loads(cleaned[start : end + 1])
-
-
-def load_existing_state() -> dict:
-    if os.path.exists("trends-data.json"):
-        with open("trends-data.json", "r", encoding="utf-8") as f:
-            return json.load(f)
-    if os.path.exists("index.html"):
-        with open("index.html", "r", encoding="utf-8") as f:
-            html = f.read()
-        m = re.search(r"/\*__INITIAL_DATA_START__\*/([\s\S]*?)/\*__INITIAL_DATA_END__\*/", html)
-        if m:
-            return json.loads(m.group(1))
-    raise FileNotFoundError("Neither trends-data.json nor index.html INITIAL_DATA found.")
-
-
-def main():
     raw_response = None
-    for model in MODELS:
+    for idx, model in enumerate(MODELS):
+        if idx > 0:
+            time.sleep(3)
         try:
             print(f"Trying model: {model}...")
-            raw_response = call_gemini(model)
+            raw_response = call_gemini_text(model, prompt)
             if raw_response:
                 print(f"Success with model: {model}")
                 break
@@ -190,7 +294,6 @@ def main():
         sys.exit(1)
 
     fresh = extract_json(raw_response)
-    state = load_existing_state()
 
     state["lastVerifiedDate"] = TODAY
     active_id = state.get("activeWeekId")
@@ -213,7 +316,7 @@ def main():
                 "enName": item.get("enName") or prev.get("enName", ""),
                 "tag": item.get("tag") or prev.get("tag", ""),
                 "updatedAt": TODAY,
-                "sourceLabel": item.get("sourceLabel") or "✓ 웹 검색 팩트체크 완료",
+                "sourceLabel": item.get("sourceLabel") or prev.get("sourceLabel") or "✓ 웹 검색 팩트체크 완료",
                 "newProduct": item.get("newProduct") or prev.get("newProduct", ""),
                 "instaFeed": item.get("instaFeed") or prev.get("instaFeed", ""),
                 "discountEvent": item.get("discountEvent") or prev.get("discountEvent", ""),
@@ -229,19 +332,19 @@ def main():
 
     if os.path.exists("index.html"):
         with open("index.html", "r", encoding="utf-8") as f:
-            html = f.read()
+            html_text = f.read()
         serialized = json.dumps(state, ensure_ascii=False, indent=2).replace("</script>", "<\\/script>")
-        html = re.sub(
+        html_text = re.sub(
             r"/\*__INITIAL_DATA_START__\*/[\s\S]*?/\*__INITIAL_DATA_END__\*/",
             f"/*__INITIAL_DATA_START__*/{serialized}/*__INITIAL_DATA_END__*/",
-            html,
+            html_text,
         )
         old_guard = "if (parsed && Array.isArray(parsed.weeks) && Array.isArray(parsed.matBrands))"
         new_guard = "if (parsed && Array.isArray(parsed.weeks) && Array.isArray(parsed.matBrands) && (!INITIAL_DATA.lastVerifiedDate || (parsed.lastVerifiedDate || '') >= INITIAL_DATA.lastVerifiedDate))"
-        if old_guard in html and new_guard not in html:
-            html = html.replace(old_guard, new_guard)
+        if old_guard in html_text and new_guard not in html_text:
+            html_text = html_text.replace(old_guard, new_guard)
         with open("index.html", "w", encoding="utf-8") as f:
-            f.write(html)
+            f.write(html_text)
 
     print(f"Successfully updated trends-data.json and index.html for {TODAY}.")
 
