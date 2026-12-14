@@ -2,8 +2,8 @@ name: Daily Pupping Trends Auto-Update
 
 on:
   schedule:
-    # 매일 오전 8시 30분 (한국 시간 KST = UTC 23:30) 자동 실행
-    - cron: '30 23 * * *'
+    # 매일 오전 6시 45분 (한국 시간 KST = UTC 21:45) 자동 실행
+    - cron: '45 21 * * *'
   workflow_dispatch:
 
 permissions:
